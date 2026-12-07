@@ -36,6 +36,16 @@ _CORR_GROUPS: dict[str, list[str]] = {
     "NZDJPY": ["AUDJPY"],
 }
 
+# Pairs the repo's own config.py header lists as strongly INVERSE (EURUSD / USDCHF at
+# -0.90): a BUY on one is the same bet as a SELL on the other, so the OPPOSITE direction
+# is the duplicate. Other relationships (JPY crosses, GBP crosses, stocks) are covered
+# by the data-driven check_dynamic_correlation() below rather than by a list of
+# correlations nobody measured.
+_INVERSE_GROUPS: dict[str, list[str]] = {
+    "EURUSD": ["USDCHF"],
+    "USDCHF": ["EURUSD"],
+}
+
 
 def _check_correlation(symbol: str, action: str, open_trades: dict) -> str | None:
     """
@@ -44,9 +54,54 @@ def _check_correlation(symbol: str, action: str, open_trades: dict) -> str | Non
     """
     # Strip broker suffix (.r / .pro / .a) — same normalisation the spread filter
     # uses. Without this the guard silently never matches on suffixed brokers.
-    corr_peers = _CORR_GROUPS.get(symbol.upper().split(".")[0], [])
-    for peer in corr_peers:
+    base = symbol.upper().split(".")[0]
+    for peer in _CORR_GROUPS.get(base, []):
         for trade in open_trades.values():
             if trade.symbol.upper().startswith(peer.upper()) and trade.direction == action:
                 return trade.symbol
+    other = "SELL" if action == "BUY" else "BUY"
+    for peer in _INVERSE_GROUPS.get(base, []):
+        for trade in open_trades.values():
+            if trade.symbol.upper().startswith(peer.upper()) and trade.direction == other:
+                return trade.symbol
+    return None
+
+
+def check_dynamic_correlation(symbol: str, action: str, open_trades: dict,
+                              get_returns, threshold: float = 0.85) -> str | None:
+    """Live correlation guard for ANY symbol (the static groups cannot list every stock).
+
+    get_returns(symbol) -> pandas Series of recent returns, or None if unavailable.
+    Blocks when the candidate's returns correlate at least `threshold` with an open
+    position in the SAME direction, or at most -threshold with one in the OPPOSITE
+    direction (both are the same bet twice). Returns the offending open symbol, or None.
+    A data failure never blocks (the static groups still apply)."""
+    try:
+        mine = get_returns(symbol)
+    except Exception:
+        return None
+    if mine is None or len(mine) < 30:
+        return None
+    seen: set[str] = set()
+    for trade in open_trades.values():
+        peer = trade.symbol
+        if peer in seen or peer.upper() == symbol.upper():
+            continue
+        seen.add(peer)
+        try:
+            theirs = get_returns(peer)
+            if theirs is None or len(theirs) < 30:
+                continue
+            joined = mine.to_frame("a").join(theirs.to_frame("b"), how="inner").dropna()
+            if len(joined) < 30:
+                continue
+            c = float(joined["a"].corr(joined["b"]))
+        except Exception:
+            continue
+        if c != c:                         # NaN (constant series)
+            continue
+        if trade.direction == action and c >= threshold:
+            return peer
+        if trade.direction != action and c <= -threshold:
+            return peer
     return None

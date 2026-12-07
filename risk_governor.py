@@ -8,6 +8,14 @@ Rules enforced before any order reaches MT5:
   4. Account-level drawdown limit (stops trading if peak equity drops > X%)
   5. Session filter: only trade during approved sessions
   6. News blackout: calendar-based blackout window
+  7. Portfolio heat: total stop-loss risk of all open positions + the new one
+     never exceeds max_portfolio_heat_pct of active equity
+  8. Stock position cap: at most max_open_stocks concurrent stock positions
+
+capital_fraction (ACTIVE_CAPITAL_PCT / 100) scales rules 1 and 4: the daily loss cap and
+the drawdown halt are measured against the ACTIVE share of the account. A fraction below 1
+only ever makes a cap smaller, so every property proved in specs/RiskGovernor.tla still holds
+(the spec's DailyLossCap constant is simply the smaller number).
 
 All money tracked in Decimal (BCMath-equivalent precision — never floats for money).
 Design formally verified with TLA+ (specs/RiskGovernor.tla).
@@ -51,6 +59,9 @@ class RiskGovernor:
         state_path: Optional[str] = None,
         account_id: Optional[str] = None,
         persist: bool = True,
+        capital_fraction: float = 1.0,
+        max_portfolio_heat_pct: Optional[float] = None,
+        max_open_stocks: Optional[int] = None,
     ):
         """
         state_path: JSON file where safety state is saved after every change and
@@ -66,6 +77,11 @@ class RiskGovernor:
         uses this while bot.py holds the account (bot_control.py, INV-BC-1):
         it can report the limits without overwriting the running bot's file.
         """
+        # (0, 1]: values above 1 are ignored so this can only tighten a cap
+        self._cap_frac           = Decimal(str(min(max(float(capital_fraction), 0.01), 1.0)))
+        self._max_heat_pct       = (Decimal(str(max_portfolio_heat_pct))
+                                    if max_portfolio_heat_pct else None)
+        self._max_open_stocks    = max_open_stocks
         self._starting_equity    = Decimal(str(starting_equity))
         self._peak_equity        = Decimal(str(starting_equity))
         self._daily_loss_cap_pct = Decimal(str(daily_loss_cap_pct))
@@ -102,10 +118,19 @@ class RiskGovernor:
         open_position_count: int,
         sessions: Optional[list] = None,
         is_blackout: bool = False,
+        open_heat_pct: Optional[float] = None,
+        new_risk_pct: float = 0.0,
+        asset_class: Optional[str] = None,
+        open_stock_count: int = 0,
     ) -> tuple[bool, str]:
         """
         Returns (True, "") if the next order is approved.
         Returns (False, reason) if any rule blocks it.
+
+        open_heat_pct / new_risk_pct: total stop-loss risk already open, and the risk the
+        new order would add, both as % of ACTIVE equity. Checked only when both the
+        governor's cap and open_heat_pct are provided.
+        asset_class / open_stock_count: for the stock position cap.
         """
         self._maybe_day_reset()
         self._open_positions = open_position_count
@@ -135,7 +160,7 @@ class RiskGovernor:
                 f"({self._daily_loss_cap_pct}% of equity). Resets tomorrow."
             )
 
-        daily_loss_cap = self._starting_equity * self._daily_loss_cap_pct / Decimal("100")
+        daily_loss_cap = self._daily_cap()
         if self._daily_pnl <= -daily_loss_cap:
             self._kill_active = True
             log.warning("KILL SWITCH ACTIVATED — daily loss cap reached.")
@@ -145,7 +170,7 @@ class RiskGovernor:
         if self._drawdown_halt:
             return False, "Drawdown halt active — account equity below max drawdown threshold."
 
-        drawdown_cap = self._peak_equity * self._max_drawdown_pct / Decimal("100")
+        drawdown_cap = self._peak_equity * self._cap_frac * self._max_drawdown_pct / Decimal("100")
         drawdown     = self._peak_equity - eq
         if drawdown >= drawdown_cap:
             self._drawdown_halt = True
@@ -164,6 +189,21 @@ class RiskGovernor:
         if self._orders_today >= self._max_orders_day:
             return False, f"Max orders/day reached ({self._max_orders_day})."
 
+        # ── Stock position cap ────────────────────────────────────────────
+        if (asset_class == "STOCK" and self._max_open_stocks is not None
+                and open_stock_count >= self._max_open_stocks):
+            return False, f"Max open stock positions reached ({self._max_open_stocks})."
+
+        # ── Portfolio heat ────────────────────────────────────────────────
+        if self._max_heat_pct is not None and open_heat_pct is not None:
+            total = Decimal(str(open_heat_pct)) + Decimal(str(max(0.0, new_risk_pct)))
+            if total > self._max_heat_pct:
+                return False, (
+                    f"Portfolio heat {float(total):.2f}% of active equity would exceed "
+                    f"the {float(self._max_heat_pct):.2f}% cap "
+                    f"(open {float(open_heat_pct):.2f}% + new {float(new_risk_pct):.2f}%)."
+                )
+
         return True, ""
 
     @_persists
@@ -179,7 +219,7 @@ class RiskGovernor:
         self._daily_pnl      += pnl
         self._open_positions  = max(0, self._open_positions - 1)
 
-        daily_loss_cap = self._starting_equity * self._daily_loss_cap_pct / Decimal("100")
+        daily_loss_cap = self._daily_cap()
         if self._daily_pnl <= -daily_loss_cap and not self._kill_active:
             self._kill_active = True
             log.warning(f"KILL SWITCH ACTIVATED by trade close. Daily P&L: {self._daily_pnl}")
@@ -196,13 +236,38 @@ class RiskGovernor:
         Fires kill switch if unrealised losses exceed daily cap.
         """
         self._maybe_day_reset()
-        daily_loss_cap = self._starting_equity * self._daily_loss_cap_pct / Decimal("100")
+        daily_loss_cap = self._daily_cap()
         total = self._daily_pnl + Decimal(str(unrealised_pnl))
         if total <= -daily_loss_cap and not self._kill_active:
             self._kill_active = True
             log.warning(
                 f"KILL SWITCH ACTIVATED by mark-to-market. Unrealised P&L: {unrealised_pnl:.2f}"
             )
+
+    def _daily_cap(self) -> Decimal:
+        """Daily loss cap in account currency: DAILY_LOSS_CAP_PCT of today's ACTIVE equity."""
+        return self._starting_equity * self._cap_frac * self._daily_loss_cap_pct / Decimal("100")
+
+    @_persists
+    def record_equity_check(self, current_equity: float) -> bool:
+        """Fast safety poll (between full ticks): fire the kill switch when equity is
+        down by the daily cap or more since the day's anchor. Equity already contains
+        realised and unrealised P&L, so this catches a loss that the once-a-minute
+        bookkeeping has not recorded yet (a stop that just filled). Returns True if the
+        kill switch is active afterwards. Fail-safe by design: a mid-day withdrawal
+        looks like a loss and trips it; a deposit can only delay it, never cause it."""
+        self._maybe_day_reset()
+        if self._kill_active:
+            return True
+        drop = self._starting_equity - Decimal(str(current_equity))
+        if drop >= self._daily_cap():
+            self._kill_active = True
+            log.warning(
+                f"KILL SWITCH ACTIVATED by equity poll: equity {float(current_equity):.2f} is "
+                f"{float(drop):.2f} below the day's anchor {float(self._starting_equity):.2f} "
+                f"(cap {float(self._daily_cap()):.2f})."
+            )
+        return self._kill_active
 
     @_persists
     def update_equity(self, current_equity: float):
@@ -252,7 +317,7 @@ class RiskGovernor:
         if gap_loss <= 0:
             return
 
-        daily_loss_cap = self._starting_equity * self._daily_loss_cap_pct / Decimal("100")
+        daily_loss_cap = self._daily_cap()
         self._daily_pnl -= gap_loss
 
         if gap_loss >= daily_loss_cap and not self._kill_active:
