@@ -36,7 +36,12 @@ from agents.desk import run_desk
 from strategy.bar_gate import BarGate
 from memory.trade_learning import (classify_outcome, update_blacklist, save_training_sample,
                                    lesson_fields, json_safe_context)
-from strategy.correlation import _check_correlation
+from strategy.correlation import _check_correlation, check_dynamic_correlation
+from strategy.sizing_policy import (active_equity, capital_fraction, kelly_to_size_mult,
+                                    check_reward_risk, open_heat_pct)
+import strategy.asset_class as asset_class
+import strategy.market_hours as market_hours
+from strategy.stock_screener import StockScreener
 
 # Fix Windows console encoding so Unicode box-drawing chars don't crash the logger
 if hasattr(sys.stdout, "reconfigure"):
@@ -199,7 +204,7 @@ class OpenTradeRecord:
 def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None):
     """control: bot_control.BotSide (pause / stop / close / retrain from an MCP
     client, specs/BotControl.tla). None = no control file (tests, backtests)."""
-    global _CONTROL_HOOK
+    global _CONTROL_HOOK, _SAFETY_HOOK
     control = control or bot_control.NullControl()
     # Limits an MCP client tightened (never looser than config.py)
     _overrides = bot_control.apply_overrides(config)
@@ -279,6 +284,9 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
         allowed_sessions     = config.ALLOWED_SESSIONS,
         state_path           = getattr(config, "GOVERNOR_STATE_PATH", "observability/governor_state.json"),
         account_id           = mt5b.get_account_login(),
+        capital_fraction     = capital_fraction(config),
+        max_portfolio_heat_pct = getattr(config, "MAX_PORTFOLIO_HEAT_PCT", None),
+        max_open_stocks      = getattr(config, "STOCK_MAX_OPEN_POSITIONS", None),
     )
     if reset_drawdown_halt:
         governor.reset_drawdown_halt(starting_equity)
@@ -367,6 +375,24 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
             log.info(f"ML gate retrained on request from an MCP client: {_res}")
         return cmd
     _CONTROL_HOOK = lambda: _handle_control()["stop"]   # noqa: E731  (polled in _sleep)
+
+    def _safety_poll() -> bool:
+        """Fast daily-cap check between ticks. True = kill switch is active, so the
+        sleep ends and the main loop's kill-switch guard closes the positions."""
+        return governor.record_equity_check(mt5b.get_account_equity())
+    if not demo_mode:
+        _SAFETY_HOOK = _safety_poll
+
+    # Stocks: screened from the broker's whole list. Switched off when an MCP client
+    # narrowed SYMBOLS, so a tightening can never be widened back by the screener.
+    stock_screener = None
+    if getattr(config, "STOCKS_ENABLED", False):
+        if "SYMBOLS" in (_overrides or {}):
+            log.warning("Stock scanning OFF: SYMBOLS was narrowed from an MCP client.")
+        else:
+            import MetaTrader5 as _mt5_mod
+            stock_screener = StockScreener(config, _mt5_mod, mt5b)
+            log.info("Stock scanning ON (screened from the broker's stock list).")
     control.update(account=str(mt5b.get_account_login() or ""), state="running")
 
     # Reconcile any positions that were open when the bot last stopped
@@ -642,6 +668,12 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
             # ── 4. Active position management (trailing SL etc.) ─────────
             if open_trades and not demo_mode:
                 pos_manager.manage(open_trades, equity)
+                try:
+                    _flat = pos_manager.flatten_stocks(open_trades, config)
+                    if _flat:
+                        log.info(f"Stock positions flattened (close/overnight rule): {_flat}")
+                except Exception as _fl_err:
+                    log.warning(f"Stock flatten check failed: {_fl_err}")
 
             # ── Equity snapshot journal ───────────────────────────────────
             if tick_count % config.EQUITY_LOG_EVERY == 0:
@@ -685,7 +717,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                 "spread": 0, "calendar": 0, "hold": 0, "confidence": 0,
                 "timing": 0, "risk_veto": 0, "ml_gate": 0, "bear_veto": 0,
                 "duplicate": 0, "correlation": 0, "governor": 0, "placed": 0,
-                "paused": 0,
+                "paused": 0, "reward_risk": 0,
             }
 
             # Stage 1 (main thread): data, filters, memory recall — all MT5 calls.
@@ -701,6 +733,33 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                 log.info(f"At max open positions ({open_count}) — skipping the symbol scan.")
                 _funnel["max_positions"] = len(symbols_list)
                 _scan_list = []
+            if stock_screener is not None and _scan_list:
+                try:
+                    _open_stocks = sum(1 for _p in all_positions
+                                       if asset_class.is_stock(_p["symbol"]))
+                    _ent_ok, _ent_why = market_hours.new_entries_allowed(config)
+                    if _open_stocks >= config.STOCK_MAX_OPEN_POSITIONS:
+                        log.debug("Stocks: at the stock position cap — not scanning stocks.")
+                    elif not _ent_ok:
+                        log.debug(f"Stocks: not scanning ({_ent_why}).")
+                    else:
+                        _held = {_p["symbol"] for _p in all_positions}
+                        _cands = stock_screener.shortlist(exclude=_held)
+                        _ref_df = mt5b.get_candles(symbols_list[0], "M15", count=2)
+                        _ref_t = _ref_df["time"].iloc[-1] if len(_ref_df) else None
+                        _live = []
+                        for _sy in _cands:
+                            try:
+                                _sdf = mt5b.get_candles(_sy, "M15", count=2)
+                                _st = _sdf["time"].iloc[-1] if len(_sdf) else None
+                                if market_hours.feed_is_live(
+                                        _st, _ref_t, config.STOCK_FEED_MAX_LAG_MIN):
+                                    _live.append(_sy)
+                            except Exception:
+                                continue
+                        _scan_list = list(_scan_list) + [x for x in _live if x not in _scan_list]
+                except Exception as _st_err:
+                    log.warning(f"Stock scan list failed (forex continues): {_st_err}")
             for symbol in _scan_list:
                 _funnel["scanned"] += 1
 
@@ -788,7 +847,18 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                             continue
 
                     # ── 6e. Spread filter ──────────────────────────────────────
-                    if getattr(config, "SPREAD_FILTER_ENABLED", False):
+                    if asset_class.is_stock(symbol):
+                        # Stocks: spread as % of price (forex pips do not apply).
+                        import MetaTrader5 as _m5s
+                        _tk = _m5s.symbol_info_tick(symbol)
+                        _mid = ((_tk.ask + _tk.bid) / 2.0) if _tk else 0.0
+                        _sp_pct = ((_tk.ask - _tk.bid) / _mid * 100.0) if _mid > 0 else 999.0
+                        if _sp_pct > config.STOCK_MAX_SPREAD_PCT:
+                            log.info(f"[{symbol}] Stock spread {_sp_pct:.3f}% > max "
+                                     f"{config.STOCK_MAX_SPREAD_PCT}% — skipping.")
+                            _funnel["spread"] += 1
+                            continue
+                    elif getattr(config, "SPREAD_FILTER_ENABLED", False):
                         spread = mt5b.get_spread_pips(symbol)
                         sym_key = symbol.upper().split(".")[0]
                         max_sp  = config.MAX_SPREAD_PIPS.get(sym_key,
@@ -1346,7 +1416,9 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                         direction     = action,
                     )
                     ml_prob   = ml_result["probability"]
-                    ml_pass   = meta_gate.should_trade(ml_prob, config.META_LABEL_MIN_PROB)
+                    _ml_min   = (config.STOCK_META_LABEL_MIN_PROB if asset_class.is_stock(symbol)
+                                 else config.META_LABEL_MIN_PROB)
+                    ml_pass   = meta_gate.should_trade(ml_prob, _ml_min)
                     log.info(
                         f"  Meta-label: prob={ml_prob:.3f} | "
                         f"{'ML' if ml_result['use_ml'] else 'heuristic'} | "
@@ -1394,7 +1466,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
 
                     if not ml_pass:
                         log.info(
-                            f"[{symbol}] Meta-label gate BLOCKED (prob={ml_prob:.3f} < {config.META_LABEL_MIN_PROB})"
+                            f"[{symbol}] Meta-label gate BLOCKED (prob={ml_prob:.3f} < {_ml_min})"
                         )
                         _funnel["ml_gate"] += 1
                         continue
@@ -1430,6 +1502,31 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                         _funnel["correlation"] += 1
                         continue
 
+                    # Live correlation check — covers every symbol, stocks included
+                    # (the static groups cannot list them). Data failures never block.
+                    if getattr(config, "DYNAMIC_CORRELATION_ENABLED", False) and open_trades:
+                        def _h1_returns(_s):
+                            _d = mt5b.get_candles(
+                                _s, "H1", count=int(config.CORRELATION_LOOKBACK_BARS) + 1)
+                            return _d["close"].pct_change().dropna().reset_index(drop=True)
+                        _dyn = check_dynamic_correlation(
+                            symbol, action, open_trades, _h1_returns,
+                            float(config.CORRELATION_THRESHOLD))
+                        if _dyn:
+                            log.info(f"[{symbol}] Dynamic correlation BLOCKED: tracks open {_dyn}.")
+                            _funnel["correlation"] += 1
+                            continue
+
+                    # Open portfolio heat (stop-risk of open positions) and the worst-case
+                    # risk of this trade, both as % of ACTIVE equity.
+                    _is_stock = asset_class.is_stock(symbol)
+                    _act_eq   = active_equity(equity, config)
+                    _open_heat = _open_heat_pct(all_positions, _act_eq)
+                    _new_risk  = 0.0
+                    if getattr(config, "SIZING_MODE", "fixed") == "risk_pct":
+                        _new_risk = float(config.RISK_PER_TRADE_PCT) * (
+                            float(config.STOCK_RISK_MULT) if _is_stock else 1.0)
+
                     # Risk Governor hard limits (global position count)
                     sessions_now = ctx.get("sessions", [])
                     allowed, reason = governor.approve(
@@ -1437,6 +1534,11 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                         open_position_count = open_count,
                         sessions            = sessions_now,
                         is_blackout         = False,
+                        open_heat_pct       = _open_heat,
+                        new_risk_pct        = _new_risk,
+                        asset_class         = ("STOCK" if _is_stock else "OTHER"),
+                        open_stock_count    = sum(1 for _p in all_positions
+                                                  if asset_class.is_stock(_p["symbol"])),
                     )
                     if not allowed:
                         log.info(f"[{symbol}] Governor BLOCKED: {reason}")
@@ -1494,6 +1596,14 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                     sl_pips  = round(ctx["atr"] / point * _sl_mult, 1)
                     tp_pips  = round(ctx["atr"] / point * _tp_base_mult, 1)
 
+                    _rr_ok, _rr_why = check_reward_risk(
+                        _tp_base_mult, _sl_mult, config,
+                        win_prob=ml_result["probability"] if ml_result.get("use_ml") else None)
+                    if not _rr_ok:
+                        log.info(f"[{symbol}] Reward:risk gate BLOCKED: {_rr_why}")
+                        _funnel["reward_risk"] += 1
+                        continue
+
                     size_mult = float(risk_assessment.get("size_multiplier", 1.0))
                     use_kelly = getattr(config, "USE_KELLY_SIZING", True)
                     if use_kelly and ml_result.get("use_ml"):
@@ -1509,11 +1619,17 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                                 f"[{symbol}] ¼-Kelly: p={ml_p:.3f}, b={payoff_b:.2f} → no edge. Skipping."
                             )
                             continue
-                        size_mult = min(size_mult, frac_k)
+                        # Fixed mode: Kelly fraction is the multiplier. risk_pct mode: the
+                        # base risk is already a fixed fraction, so scale against it
+                        # (otherwise Kelly would be applied twice).
+                        size_mult = min(size_mult, kelly_to_size_mult(frac_k, config))
                         log.info(
                             f"¼-Kelly: p={ml_p:.3f}, b={payoff_b:.2f} → "
                             f"size={size_mult:.2f} (fraction={frac_k:.3f})"
                         )
+
+                    if asset_class.is_stock(symbol):
+                        size_mult *= float(config.STOCK_RISK_MULT)
 
                     # ── HMM HIGH_VOL size reduction ──────────────────────────
                     # When the latent vol regime is HIGH_VOL or has high transition
@@ -1571,7 +1687,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                         getattr(config, "SIZING_MODE", "fixed"),
                         size_mult,
                         base_lot    = config.LOT_SIZE,
-                        equity      = equity,
+                        equity      = active_equity(equity, config),
                         risk_pct    = getattr(config, "RISK_PER_TRADE_PCT", 0.5),
                         sl_distance = sl_pips * point,
                         tick_value  = float(getattr(sym_info, "trade_tick_value", 0.0) or 0.0),
@@ -1723,6 +1839,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
         log.info("Stopped by user (Ctrl+C).")
     finally:
         _CONTROL_HOOK = None
+        _SAFETY_HOOK = None
         mt5b.disconnect()
         journal.print_summary()
         try:
@@ -1761,8 +1878,15 @@ def _ctx_to_query(ctx: dict, regime_info: dict) -> str:
     return " | ".join(p for p in parts if p.split()[-1])
 
 
+def _open_heat_pct(positions: list[dict], active_eq: float) -> float:
+    """Open stop-risk as % of active equity (shared logic: strategy.sizing_policy)."""
+    import MetaTrader5 as _m5
+    return open_heat_pct(positions, active_eq, config, _m5, mt5b)
+
+
 _CONTROL_HOOK = None   # set by run(): reads the control file, True = stop requested
 _CONTROL_POLL_S = 2.0
+_SAFETY_HOOK = None    # set by run(): fast daily-cap equity check, True = kill switch active
 
 
 def _sleep(tick_start: datetime):
@@ -1770,11 +1894,21 @@ def _sleep(tick_start: datetime):
     sleep_s = max(5, config.CHECK_INTERVAL_SECONDS - elapsed)
     log.info(f"Next tick in {sleep_s:.0f}s")
     end = time.monotonic() + sleep_s
+    _safety_every = float(getattr(config, "SAFETY_POLL_SECONDS", 5))
+    _next_safety = time.monotonic() + _safety_every
     while True:
         left = end - time.monotonic()
         if left <= 0:
             return
         time.sleep(min(_CONTROL_POLL_S, left))
+        if _SAFETY_HOOK is not None and time.monotonic() >= _next_safety:
+            _next_safety = time.monotonic() + _safety_every
+            try:
+                if _SAFETY_HOOK():             # daily cap hit between ticks
+                    log.warning("Safety poll: kill switch active — waking the main loop.")
+                    return
+            except Exception as e:
+                log.debug(f"Safety poll failed: {e}")
         if _CONTROL_HOOK is not None:          # pause / stop / close / retrain requests
             try:
                 if _CONTROL_HOOK():

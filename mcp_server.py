@@ -51,7 +51,11 @@ from risk_governor import RiskGovernor               # noqa: E402
 from strategy.indicators import compute, feature_vector, market_fingerprint  # noqa: E402
 from strategy.regime import classify as classify_regime                     # noqa: E402
 from strategy.position_sizing import compute_lot                            # noqa: E402
-from strategy.correlation import _check_correlation                         # noqa: E402
+from strategy.correlation import _check_correlation, check_dynamic_correlation  # noqa: E402
+from strategy.sizing_policy import (active_equity, capital_fraction, kelly_to_size_mult,  # noqa: E402
+                                    check_reward_risk, open_heat_pct)
+import strategy.asset_class as asset_class                                      # noqa: E402
+import strategy.market_hours as market_hours                                    # noqa: E402
 
 READ_ONLY   = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
 DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
@@ -161,6 +165,9 @@ def _governor(equity: float) -> RiskGovernor:
         state_path         = getattr(config, "GOVERNOR_STATE_PATH", "observability/governor_state.json"),
         account_id         = mt5b.get_account_login(),
         persist            = _acct().held_here,
+        capital_fraction   = capital_fraction(config),
+        max_portfolio_heat_pct = getattr(config, "MAX_PORTFOLIO_HEAT_PCT", None),
+        max_open_stocks    = getattr(config, "STOCK_MAX_OPEN_POSITIONS", None),
     )
 
 
@@ -369,8 +376,20 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
     if bot_control.read_control().get("paused"):
         blockers.append("Trading is paused (pause_trading). Call resume_trading to allow orders.")
     blackout, why = _calendar().is_blackout()
+    is_stock = asset_class.classify(sym, info) == asset_class.STOCK
+    act_eq = active_equity(equity, config)
+    with _MT5_LOCK:
+        import MetaTrader5 as _m5
+        heat = open_heat_pct(positions, act_eq, config, _m5, mt5b)
+    new_risk = 0.0
+    if getattr(config, "SIZING_MODE", "fixed") == "risk_pct":
+        new_risk = float(config.RISK_PER_TRADE_PCT) * (float(config.STOCK_RISK_MULT) if is_stock else 1.0)
     ok, reason = gov.approve(current_equity=equity, open_position_count=len(positions),
-                             sessions=ctx.get("sessions", []), is_blackout=blackout)
+                             sessions=ctx.get("sessions", []), is_blackout=blackout,
+                             open_heat_pct=heat, new_risk_pct=new_risk,
+                             asset_class="STOCK" if is_stock else "OTHER",
+                             open_stock_count=sum(1 for p in positions
+                                                  if asset_class.is_stock(p["symbol"])))
     if not ok:
         blockers.append(f"Risk governor: {reason}")
     if blackout:
@@ -382,7 +401,26 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
     corr = _check_correlation(sym, direction, peers)
     if corr:
         blockers.append(f"Correlation guard: {corr} already open {direction}.")
-    if getattr(config, "SPREAD_FILTER_ENABLED", False):
+    elif getattr(config, "DYNAMIC_CORRELATION_ENABLED", False) and peers:
+        def _h1_returns(s):
+            with _MT5_LOCK:
+                d = mt5b.get_candles(s, "H1", count=int(config.CORRELATION_LOOKBACK_BARS) + 1)
+            return d["close"].pct_change().dropna().reset_index(drop=True)
+        dyn = check_dynamic_correlation(sym, direction, peers, _h1_returns,
+                                        float(config.CORRELATION_THRESHOLD))
+        if dyn:
+            blockers.append(f"Correlation guard: {dyn} moves with {sym} (live correlation).")
+    if is_stock:
+        ent_ok, ent_why = market_hours.new_entries_allowed(config)
+        if not ent_ok:
+            blockers.append(f"Stock market hours: {ent_why}")
+        with _MT5_LOCK:
+            tk = _m5.symbol_info_tick(sym)
+        mid = ((tk.ask + tk.bid) / 2.0) if tk else 0.0
+        sp_pct = ((tk.ask - tk.bid) / mid * 100.0) if mid > 0 else 999.0
+        if sp_pct > config.STOCK_MAX_SPREAD_PCT:
+            blockers.append(f"Stock spread {sp_pct:.3f}% > max {config.STOCK_MAX_SPREAD_PCT}%.")
+    elif getattr(config, "SPREAD_FILTER_ENABLED", False):
         max_sp = config.MAX_SPREAD_PIPS.get(sym.upper().split(".")[0],
                                             config.MAX_SPREAD_PIPS.get("DEFAULT", 5.0))
         if ctx["spread_pips"] and ctx["spread_pips"] > max_sp:
@@ -407,7 +445,7 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
             blockers.append(f"Setup blacklist: {th}+ consecutive losses on {sym} in "
                             f"{regime_name} (cleared by the next win).")
     ml = _meta_gate().predict(feature_vector(ctx), ctx, direction=direction)
-    min_p = config.META_LABEL_MIN_PROB
+    min_p = config.STOCK_META_LABEL_MIN_PROB if is_stock else config.META_LABEL_MIN_PROB
     if ml["probability"] < min_p:
         blockers.append(f"ML gate: win probability {ml['probability']:.3f} < {min_p} "
                         f"({'model' if ml['use_ml'] else 'heuristic'}).")
@@ -416,9 +454,11 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
                               getattr(config, "KELLY_FRACTION", 0.25))
         if frac <= 0:
             blockers.append("Kelly: no edge at these odds.")
-        elif frac < size_multiplier:
-            adjustments.append(f"Kelly {size_multiplier:.2f} → {frac:.2f}")
-            size_multiplier = frac
+        else:
+            k_mult = kelly_to_size_mult(frac, config)   # same rule as bot.py (no double Kelly)
+            if k_mult < size_multiplier:
+                adjustments.append(f"Kelly {size_multiplier:.2f} → {k_mult:.2f}")
+                size_multiplier = k_mult
     if getattr(config, "LOSS_STREAK_ENABLED", False):
         streak = loss_streak(_journal(), sym)
         if streak >= getattr(config, "LOSS_STREAK_THRESHOLD", 3):
@@ -436,6 +476,15 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
             adjustments.append(f"High volatility (ATR {atr_p:.0f}th pct) → size × {m}")
             size_multiplier *= m
 
+    rr_ok, rr_why = check_reward_risk(
+        tp_mult, sl_mult, config,
+        win_prob=ml["probability"] if ml.get("use_ml") else None)
+    if not rr_ok:
+        blockers.append(f"Reward:risk gate: {rr_why}")
+    if is_stock:
+        size_multiplier *= float(config.STOCK_RISK_MULT)
+        adjustments.append(f"Stock risk × {config.STOCK_RISK_MULT}")
+
     point     = float(getattr(info, "point", 0.00001) or 0.00001)
     sl_points = round(ctx["atr"] / point * sl_mult, 1)
     tp_points = round(ctx["atr"] / point * tp_mult, 1)
@@ -443,7 +492,7 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
     tick_size  = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
     lot, lot_note = compute_lot(
         getattr(config, "SIZING_MODE", "fixed"), size_multiplier,
-        base_lot=config.LOT_SIZE, equity=equity,
+        base_lot=config.LOT_SIZE, equity=act_eq,
         risk_pct=getattr(config, "RISK_PER_TRADE_PCT", 0.5),
         sl_distance=sl_points * point, tick_value=tick_value, tick_size=tick_size,
         vol_min=float(getattr(info, "volume_min", 0.01) or 0.01),

@@ -141,15 +141,39 @@ LOT_SIZE     = 0.01          # Micro lot = ~$1/pip on EURUSD. Start small.
 #             Kelly / HMM / volatility / loss-streak adjustments have no effect.
 # "risk_pct": risk RISK_PER_TRADE_PCT of equity per trade (× size multiplier),
 #             sized from the stop distance; skipped if below the broker minimum.
-SIZING_MODE        = "fixed"
-RISK_PER_TRADE_PCT = 0.5     # % of equity risked per trade in "risk_pct" mode
+SIZING_MODE        = "risk_pct"   # was "fixed": size from the stop distance, so the Kelly /
+                                  # volatility / loss-streak cuts actually change the lot
+RISK_PER_TRADE_PCT = 0.5     # % of ACTIVE equity risked per trade in "risk_pct" mode
 MAX_LOT_SIZE       = 1.0     # hard cap per order in "risk_pct" mode
+
+# --- Active capital (reserve) ---
+# Only this % of account equity is treated as trading capital. Position size, the
+# daily loss cap, the drawdown halt, the portfolio heat cap and the per-position loss
+# cap are all measured against it. The rest is a reserve the bot never risks.
+# Example (50): with $10,000 equity the bot works with $5,000, so a 2% daily cap is
+# $100. 100 = use the whole account (the old behaviour). Values above 100 are ignored.
+ACTIVE_CAPITAL_PCT = 50.0
 
 # --- Risk Governor (SAFETY — never remove) ---
 MAX_OPEN_POSITIONS  = 3      # Up to 3 concurrent trades (diversified across uncorrelated pairs)
 MAX_ORDERS_PER_DAY  = 8      # Up to 8 trades per day across all symbols
-DAILY_LOSS_CAP_PCT  = 2.0    # Kill the bot for the day if account drops 2%
-MAX_DRAWDOWN_PCT    = 10.0   # Halt if account drops 10% from peak equity
+DAILY_LOSS_CAP_PCT  = 2.0    # Kill the bot for the day if ACTIVE capital drops 2%
+MAX_DRAWDOWN_PCT    = 10.0   # Halt if ACTIVE capital drops 10% from peak equity
+# Portfolio heat: the most that ALL open positions together can lose if every stop is
+# hit, as % of active equity. Common professional range is 3-6%; 3 is the tight end.
+MAX_PORTFOLIO_HEAT_PCT = 3.0
+# Fast safety poll: between full ticks the daily-loss cap is re-checked this often.
+SAFETY_POLL_SECONDS = 5
+
+# --- Trade quality gates ---
+# Smallest take-profit : stop-loss ratio the bot will place. The current geometry runs
+# from 1.25 (high-volatility FX) to 2.1; 1.2 blocks only a broken configuration. It is
+# NOT forced to 3: win rate falls as targets move out, so a fixed 1:3 can lose money
+# (see the PR notes). Raise it only after measuring your own win rate.
+MIN_REWARD_RISK = 1.2
+# The ML win probability must beat the break-even win rate 1/(1+R:R) by this much, to
+# cover spread/commission/slippage (retail break-even is ~1-3 points above the maths).
+MIN_EDGE_MARGIN = 0.02
 
 # --- Session Filter ---
 # Only trade during these sessions. Empty list = always trade.
@@ -183,6 +207,43 @@ ATR_TRAIL_MULT      = 1.0    # Trail at ATR * this multiplier behind price
 PARTIAL_CLOSE_PIPS  = 30     # Close 50% of position after this many pips
 MAX_HOLD_HOURS      = 48     # Force-close if held this long with < 5 pips profit
 MAX_POSITION_LOSS_USD = None  # Emergency close if single position loses this much (None = disabled)
+# Emergency close when ONE position's loss reaches this % of active equity (used when
+# MAX_POSITION_LOSS_USD is None). The stop risks RISK_PER_TRADE_PCT, so 1.0 is 2x the
+# planned loss: it only fires when a gap or slippage has blown through the stop.
+MAX_POSITION_LOSS_PCT = 1.0
+
+# --- Correlation guard ---
+# Static groups (strategy/correlation.py) plus a live check: block a new trade when its
+# recent returns are correlated at least this much with an open position in the same
+# direction (or inversely correlated with one in the opposite direction). Works for any
+# symbol, including stocks. If price data is unavailable the static groups still apply.
+DYNAMIC_CORRELATION_ENABLED = True
+CORRELATION_THRESHOLD       = 0.85
+CORRELATION_LOOKBACK_BARS   = 120     # H1 bars of returns compared
+
+# ── Stocks (US stock CFDs, any symbol the broker offers) ─────────────────────
+# Each cycle the screener ranks every stock CFD the broker lists and sends only the top
+# STOCK_SHORTLIST_SIZE to the AI desk (scanning all of them every minute would be slow
+# and costly). Nothing is hard-coded: set STOCKS_ENABLED = False to trade forex only.
+# Stock CFDs gap overnight and on earnings, and a stop does not guarantee its price
+# through a gap, so stock positions are intraday only: no new entries near the open or
+# the close, and everything is closed before the US close.
+STOCKS_ENABLED               = True
+STOCK_SHORTLIST_SIZE         = 10      # stocks per cycle that reach the AI desk
+STOCK_SCREEN_INTERVAL_MIN    = 30      # re-rank the broker's stock list this often
+STOCK_SCREEN_MAX_UNIVERSE    = 400     # most stocks examined per ranking pass
+STOCK_MAX_SPREAD_PCT         = 0.15    # skip a stock whose spread is above this % of price
+STOCK_MIN_ATR_PCT            = 0.20    # hourly ATR must be at least this % of price (needs movement)
+STOCK_MAX_ATR_PCT            = 3.00    # ...and at most this % (too wild to size safely)
+STOCK_MIN_PRICE              = 5.0     # skip penny stocks
+STOCK_MAX_OPEN_POSITIONS     = 2       # concurrent stock positions (inside MAX_OPEN_POSITIONS)
+STOCK_RISK_MULT              = 0.5     # stocks risk half of RISK_PER_TRADE_PCT
+STOCK_META_LABEL_MIN_PROB    = 0.55    # stricter ML gate: the model was trained mostly on forex
+STOCK_NO_ENTRY_AFTER_OPEN_MIN = 20     # no new stock entries in the first N minutes after the open
+STOCK_NO_ENTRY_BEFORE_CLOSE_MIN = 60   # no new stock entries in the last N minutes
+STOCK_FLATTEN_BEFORE_CLOSE_MIN = 15    # close all stock positions N minutes before the close
+STOCK_PIP_ATR_DIVISOR        = 12.0    # break-even / trail distances: 1 "pip" = hourly ATR / this
+STOCK_FEED_MAX_LAG_MIN       = 30      # stock feed counts as live if its last M15 bar is this recent
 
 # --- Memory (selective — only genuinely useful lessons) ---
 MEMORY_DB_PATH              = "memory/trading_memory.db"
