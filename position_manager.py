@@ -25,6 +25,9 @@ import logging
 from datetime import datetime, timezone
 
 import mt5_bridge as mt5b
+from strategy import asset_class as _ac
+from strategy import market_hours as _mh
+from strategy.sizing_policy import active_equity as _active_equity
 
 log = logging.getLogger("PositionManager")
 
@@ -75,6 +78,14 @@ class PositionManager:
         # check made pips_profit 10x too large on every JPY cross, firing
         # break-even/trailing/partial-close at 1/10 the intended distance.
         pip_size = point * 10 if sym_info.digits in (3, 5) else point
+        if _ac.classify(symbol, sym_info) == _ac.STOCK:
+            # A stock quoted to 2 decimals would get pip = 0.01, i.e. break-even after
+            # a 15-cent move and trailing after 20 cents: far inside normal noise. Scale
+            # the "pip" to the stock's own volatility so BREAKEVEN_PIPS / TRAIL_START_PIPS
+            # mean the same number of ATRs they mean on a forex pair.
+            _atr = getattr(record, "atr", None)
+            if _atr and _atr > 0:
+                pip_size = max(point, _atr / float(getattr(cfg, "STOCK_PIP_ATR_DIVISOR", 12.0)))
 
         pips_profit = (
             (price_curr - price_open) / pip_size if is_buy
@@ -145,6 +156,10 @@ class PositionManager:
 
         # ── 5. Position-level emergency exit ─────────────────────────────────
         max_pos_loss = getattr(cfg, "MAX_POSITION_LOSS_USD", None)
+        if not max_pos_loss:
+            pct = getattr(cfg, "MAX_POSITION_LOSS_PCT", None)
+            if pct:
+                max_pos_loss = _active_equity(equity, cfg) * float(pct) / 100.0
         if max_pos_loss and profit < -abs(max_pos_loss):
             pos_type = "BUY" if is_buy else "SELL"
             log.warning(f"Ticket {ticket}: emergency exit — loss {profit:.2f} > max {max_pos_loss:.2f}")
@@ -220,6 +235,38 @@ class PositionManager:
                         f"at +{pips_profit:.1f} pips (2R = {t2_pips:.0f} pips)"
                     )
                     # Remaining ~34% rides with the trailing stop already active
+
+    def flatten_stocks(self, open_trades: dict, cfg, now_utc=None) -> list[int]:
+        """Close stock positions that must not stay open: the US close is near, or the
+        position was opened on an earlier New York day. Stock CFDs gap overnight and on
+        earnings, and a stop is not guaranteed through a gap, so they are intraday only.
+        Returns the tickets it closed. Does nothing while the market is closed."""
+        closed: list[int] = []
+        if not open_trades:
+            return closed
+        import MetaTrader5 as mt5
+        state = _mh.session_state(now_utc)
+        for ticket, record in list(open_trades.items()):
+            try:
+                positions = mt5.positions_get(ticket=ticket)
+                if not positions:
+                    continue
+                pos = positions[0]
+                if _ac.classify(pos.symbol, mt5.symbol_info(pos.symbol)) != _ac.STOCK:
+                    continue
+                opened = _mh.et_date_of(getattr(record, "entry_time", None))
+                must, why = _mh.must_flatten(cfg, opened, state)
+                if not must:
+                    continue
+                pos_type = "BUY" if pos.type == mt5.ORDER_TYPE_BUY else "SELL"
+                if mt5b.close_position(ticket, pos.symbol, pos.volume, pos_type, cfg.MAGIC_NUMBER):
+                    log.warning(f"Ticket {ticket}: closed {pos.symbol} — {why}")
+                    closed.append(ticket)
+                else:
+                    log.error(f"Ticket {ticket}: could not close {pos.symbol} ({why}) — retries next tick.")
+            except Exception as e:
+                log.error(f"Stock flatten error for ticket {ticket}: {e}")
+        return closed
 
     def close_all(self, open_trades: dict, cfg) -> None:
         """Force-close ALL open positions. Called when kill switch activates."""

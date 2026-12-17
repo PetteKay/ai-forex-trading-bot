@@ -108,7 +108,23 @@ trading loop.
 5. **Error boundaries**: a failure in one symbol's scan skips that symbol,
    never kills the loop; an unhandled crash restarts the bot via a supervisor,
    re-adopting open positions from MT5 on startup.
-6. **Process isolation**: yfinance/curl_cffi calls (known to hard-crash the
+6. **Capital protection and stocks** (`config.py`): trades are sized by
+   `risk_pct` (0.5% of *active* equity per trade); only `ACTIVE_CAPITAL_PCT`
+   (default 50%) of equity is treated as working capital, and the daily-loss and
+   drawdown caps scale with it, so the rest is a reserve. A fast poll
+   (`SAFETY_POLL_SECONDS`) checks the daily cap between ticks. Entries must clear a
+   minimum reward:risk gate and a portfolio-heat cap (`MAX_PORTFOLIO_HEAT_PCT`);
+   correlation is also checked live from H1 returns. Stocks are screened from the
+   broker's whole list (`STOCKS_ENABLED`), traded intraday only (flattened before the
+   US close), with their own spread, ML-threshold, size and position-count limits.
+7. **Panic button without MCP** (`panic.py`): `python panic.py` pauses all trading and
+   closes every open bot position (asks the running bot to do it, or does it itself if
+   no bot is running). `--stop` also stops the bot. `Ctrl+C` in the bot window stops the
+   bot but leaves positions open under their SL/TP. A **performance-decay monitor**
+   halves new-trade size when the last 30 closed trades are reliably losing (t-test),
+   and an order whose reply is lost or timed out is checked against open positions so a
+   fill is never doubled or missed; partial fills are recorded at the filled volume.
+8. **Process isolation**: yfinance/curl_cffi calls (known to hard-crash the
    interpreter on Windows network errors) run in a disposable child process.
 
 ### Alpha signal discovery (NVIDIA NeMo Agent Toolkit)

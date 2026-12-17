@@ -54,6 +54,32 @@ RETCODE_NAMES = {
 _RETCODE_SUCCESS = {mt5.TRADE_RETCODE_DONE, 10010}  # DONE + DONE_PARTIAL
 # Retcodes where a price-retry is appropriate
 _RETCODE_RETRY   = {10004, 10020, 10021}             # REQUOTE, PRICE_CHANGED, PRICE_OFF
+# Retcodes (or no reply at all) where the order MAY have reached the broker anyway.
+# Before reporting failure we look for a new position of ours, so a fill is never lost
+# and never doubled. None = order_send returned nothing.
+_RETCODE_AMBIGUOUS = {None, 10011, 10012, 10031}     # (none), ERROR, TIMEOUT, CONNECTION
+
+
+def _our_position_tickets(symbol: str, magic: int):
+    """Tickets of our open positions on `symbol`; None if MT5 cannot say."""
+    try:
+        ps = mt5.positions_get(symbol=symbol)
+        return {p.ticket for p in (ps or ()) if p.magic == magic}
+    except Exception:
+        return None
+
+
+def _find_new_position(symbol: str, magic: int, order_type: int, before):
+    """A position of ours (same side) that did not exist before the order, else None."""
+    if before is None:
+        return None
+    try:
+        for p in (mt5.positions_get(symbol=symbol) or ()):
+            if p.magic == magic and p.type == order_type and p.ticket not in before:
+                return p
+    except Exception:
+        pass
+    return None
 
 
 def connect() -> bool:
@@ -394,6 +420,7 @@ def place_order(
 
     point        = info.point
     filling_mode = _detect_filling_mode(symbol)
+    _before = _our_position_tickets(symbol, magic)
 
     for attempt in range(max_retries):
         tick = mt5.symbol_info_tick(symbol)
@@ -430,12 +457,29 @@ def place_order(
         retcode = result.retcode if result else None
         retname = RETCODE_NAMES.get(retcode, str(retcode))
 
+        if retcode in _RETCODE_AMBIGUOUS and not (result and retcode in _RETCODE_SUCCESS):
+            found = _find_new_position(symbol, magic, order_type, _before)
+            if found is not None:
+                log.warning(
+                    f"Order reply was '{retname}' but a new {direction} position {found.ticket} "
+                    f"exists on {symbol}: treating it as filled (no retry, no duplicate)."
+                )
+                return {"ticket": found.ticket, "price": found.price_open, "sl": found.sl,
+                        "tp": found.tp, "volume": float(found.volume), "recovered": True}
+
         if result and retcode in _RETCODE_SUCCESS:
+            filled = float(getattr(result, "volume", 0) or 0) or float(lot_size)
+            if filled < float(lot_size) - 1e-9:
+                log.warning(
+                    f"PARTIAL FILL on {symbol}: asked {lot_size}, got {filled}. "
+                    f"Risk and records use the filled volume."
+                )
             log.info(
-                f"Order placed: {direction} {lot_size} {symbol} @ {price} "
+                f"Order placed: {direction} {filled} {symbol} @ {price} "
                 f"| SL={sl} TP={tp} | Ticket={result.order} | Fill={retname}"
             )
-            return {"ticket": result.order, "price": price, "sl": sl, "tp": tp}
+            return {"ticket": result.order, "price": price, "sl": sl, "tp": tp,
+                    "volume": filled}
 
         if retcode in _RETCODE_RETRY:
             log.warning(f"Order requote/price change ({retname}), retrying...")

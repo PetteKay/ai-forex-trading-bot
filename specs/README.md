@@ -5,7 +5,7 @@ check the same properties on the Python code.
 
 | Spec | Models | Code | Tests |
 |---|---|---|---|
-| `RiskGovernor.tla` | daily loss cap, kill-switch latch, max positions / orders, equity never negative | `risk_governor.py` | `tests/test_risk_governor*.py`, `tests/test_phase1_fixes.py` |
+| `RiskGovernor.tla` | daily loss cap, kill-switch latch, max positions / orders, equity never negative, portfolio heat cap, stock position cap | `risk_governor.py` | `tests/test_risk_hardening.py`, `tests/test_phase1_fixes.py` |
 | `OrderStateMachine.tla` | one order: signal → governor → fill → close | `bot.py`, `mt5_bridge.py` | `tests/test_critical_fixes.py` |
 | `PositionLifecycle.tla` | stop loss never widens, break-even, partial closes | `position_manager.py` | `tests/test_sl_never_widens.py` |
 | `BotControl.tla` | `bot.py` controlled from an MCP client: one trader per account, booked once, stop by instance, confirmed pause, limits only tighten, kill switch untouched; liveness of stop / booking / close requests | `bot_control.py`, `bot.py`, `mcp_server.py`, `trade_booking.py` | `tests/test_bot_control.py` |
@@ -31,7 +31,7 @@ model, because liveness checking costs more.
 
 | Model | Distinct states | Result |
 |---|---|---|
-| RiskGovernor | 46,136 | no error |
+| RiskGovernor | 221,352 | no error |
 | OrderStateMachine | 4,246,401 (52 min) | no error |
 | PositionLifecycle | 5,550 | no error |
 | BotControl (safety) | 10,029,140 | no error |
