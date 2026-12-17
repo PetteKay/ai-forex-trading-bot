@@ -101,3 +101,19 @@ def open_heat_pct(positions: list[dict], active_eq: float, cfg, mt5_module, brid
         except Exception:
             total += per_trade
     return total / active_eq * 100.0
+
+
+def heat_allows(open_heat_pct: float, new_risk_usd: float, active_eq: float, cfg) -> tuple[bool, str]:
+    """Exact post-sizing portfolio-heat check (works for fixed and risk_pct sizing).
+
+    The governor checks heat before the lot is known; this checks again with the real
+    lot and stop. Same limit (MAX_PORTFOLIO_HEAT_PCT), so it only ever tightens."""
+    cap = getattr(cfg, "MAX_PORTFOLIO_HEAT_PCT", None)
+    if cap is None or active_eq <= 0:
+        return True, ""
+    new_pct = max(0.0, float(new_risk_usd)) / float(active_eq) * 100.0
+    total = float(open_heat_pct) + new_pct
+    if total > float(cap) + 1e-9:
+        return False, (f"Portfolio heat {total:.2f}% (open {open_heat_pct:.2f}% + this trade "
+                       f"{new_pct:.2f}%) would exceed the {float(cap):.2f}% cap.")
+    return True, ""

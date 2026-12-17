@@ -117,7 +117,14 @@ trading loop.
    correlation is also checked live from H1 returns. Stocks are screened from the
    broker's whole list (`STOCKS_ENABLED`), traded intraday only (flattened before the
    US close), with their own spread, ML-threshold, size and position-count limits.
-7. **Process isolation**: yfinance/curl_cffi calls (known to hard-crash the
+7. **Panic button without MCP** (`panic.py`): `python panic.py` pauses all trading and
+   closes every open bot position (asks the running bot to do it, or does it itself if
+   no bot is running). `--stop` also stops the bot. `Ctrl+C` in the bot window stops the
+   bot but leaves positions open under their SL/TP. A **performance-decay monitor**
+   halves new-trade size when the last 30 closed trades are reliably losing (t-test),
+   and an order whose reply is lost or timed out is checked against open positions so a
+   fill is never doubled or missed; partial fills are recorded at the filled volume.
+8. **Process isolation**: yfinance/curl_cffi calls (known to hard-crash the
    interpreter on Windows network errors) run in a disposable child process.
 
 ### Alpha signal discovery (NVIDIA NeMo Agent Toolkit)

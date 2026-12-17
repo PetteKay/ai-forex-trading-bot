@@ -570,3 +570,12 @@ MCP_HTTP_ALLOW_TRADING = False
 #             (no LLM key needed)
 #   "llm"     the bot's own reflection agent writes them (needs LLM_API_KEY)
 MCP_LESSONS            = "client"
+
+# ── Performance-decay monitor (strategy/decay_monitor.py) ───────────────────
+# If the last DECAY_WINDOW_TRADES closed trades have a mean P&L that is negative and
+# statistically below zero (t-stat <= DECAY_T_STAT_LIMIT, about one-sided 10%), new
+# trades are sized DECAY_SIZE_MULT x until the window recovers. Only ever reduces size.
+DECAY_MONITOR_ENABLED = True
+DECAY_WINDOW_TRADES   = 30
+DECAY_T_STAT_LIMIT    = -1.3
+DECAY_SIZE_MULT       = 0.5

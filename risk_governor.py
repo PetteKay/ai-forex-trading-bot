@@ -259,6 +259,14 @@ class RiskGovernor:
         self._maybe_day_reset()
         if self._kill_active:
             return True
+        try:
+            eq_f = float(current_equity)
+        except (TypeError, ValueError):
+            return self._kill_active
+        if not (eq_f > 0.0) or eq_f != eq_f:
+            # No usable account snapshot (MT5 returns 0.0 when it has none): that is a
+            # missing reading, not a total loss. Never trip the kill switch on it.
+            return self._kill_active
         drop = self._starting_equity - Decimal(str(current_equity))
         if drop >= self._daily_cap():
             self._kill_active = True

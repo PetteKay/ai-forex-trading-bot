@@ -53,7 +53,7 @@ from strategy.regime import classify as classify_regime                     # no
 from strategy.position_sizing import compute_lot                            # noqa: E402
 from strategy.correlation import _check_correlation, check_dynamic_correlation  # noqa: E402
 from strategy.sizing_policy import (active_equity, capital_fraction, kelly_to_size_mult,  # noqa: E402
-                                    check_reward_risk, open_heat_pct)
+                                    check_reward_risk, heat_allows, open_heat_pct)
 import strategy.asset_class as asset_class                                      # noqa: E402
 import strategy.market_hours as market_hours                                    # noqa: E402
 
@@ -377,6 +377,8 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
         blockers.append("Trading is paused (pause_trading). Call resume_trading to allow orders.")
     blackout, why = _calendar().is_blackout()
     is_stock = asset_class.classify(sym, info) == asset_class.STOCK
+    if is_stock and not getattr(config, "STOCKS_ENABLED", False):
+        blockers.append("Stock trading is switched off (STOCKS_ENABLED = False).")
     act_eq = active_equity(equity, config)
     with _MT5_LOCK:
         import MetaTrader5 as _m5
@@ -503,6 +505,15 @@ def _plan(symbol: str, direction: str, size_multiplier: float, mine: bool = None
         blockers.append(f"Sizing: {lot_note}")
     price = ctx["live_price"]
     sign  = 1 if direction == "BUY" else -1
+    if lot > 0:
+        try:                         # exact heat check with the real lot and stop
+            with _MT5_LOCK:
+                new_usd = mt5b.get_risk_usd(sym, price, price - sign * sl_points * point, lot)
+            h_ok, h_why = heat_allows(heat, new_usd, act_eq, config)
+            if not h_ok:
+                blockers.append(h_why)
+        except Exception as e:
+            log.debug(f"Heat re-check skipped: {e}")
     risk_usd = (lot * (sl_points * point) / tick_size * tick_value) if tick_size else None
     return {
         "symbol": sym, "direction": direction, "allowed": not blockers, "blockers": blockers,
@@ -566,12 +577,13 @@ def _place_locked(symbol: str, direction: str, size_multiplier: float, reason: s
     if not result:
         return _jsonable({"placed": False, "error": "MT5 rejected the order (see server log).", **plan})
     gov.record_order_placed()
+    filled = float(result.get("volume") or plan["lot"])
     confidence = max(0, min(100, int(confidence or 0)))
     try:
         _journal().log_trade_open(
             ticket=result["ticket"], symbol=plan["symbol"], direction=plan["direction"],
             entry_price=result["price"], sl=result["sl"], tp=result["tp"],
-            volume=plan["lot"], confidence=confidence, regime=plan["regime"] or "",
+            volume=filled, confidence=confidence, regime=plan["regime"] or "",
             fingerprint=market_fingerprint(ctx), size_multiplier=plan.get("size_multiplier", 1.0))
     except Exception as e:
         log.warning(f"Journal write failed: {e}")
@@ -582,7 +594,7 @@ def _place_locked(symbol: str, direction: str, size_multiplier: float, reason: s
         risk_usd = 0.0
         try:
             with _MT5_LOCK:
-                risk_usd = mt5b.get_risk_usd(plan["symbol"], result["price"], result["sl"], plan["lot"])
+                risk_usd = mt5b.get_risk_usd(plan["symbol"], result["price"], result["sl"], filled)
         except Exception as e:      # the plan's own risk figure is the fallback
             log.warning(f"MT5 risk calc failed, using the plan's risk: {e}")
         _memory().save_open_context(

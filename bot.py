@@ -42,6 +42,8 @@ from strategy.sizing_policy import (active_equity, capital_fraction, kelly_to_si
 import strategy.asset_class as asset_class
 import strategy.market_hours as market_hours
 from strategy.stock_screener import StockScreener
+from strategy.decay_monitor import DecayMonitor
+from strategy.sizing_policy import heat_allows
 
 # Fix Windows console encoding so Unicode box-drawing chars don't crash the logger
 if hasattr(sys.stdout, "reconfigure"):
@@ -379,7 +381,10 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
     def _safety_poll() -> bool:
         """Fast daily-cap check between ticks. True = kill switch is active, so the
         sleep ends and the main loop's kill-switch guard closes the positions."""
-        return governor.record_equity_check(mt5b.get_account_equity())
+        _eq = mt5b.get_account_equity()
+        if not _eq or _eq <= 0:          # MT5 gave no snapshot (it returns 0.0): skip
+            return False
+        return governor.record_equity_check(_eq)
     if not demo_mode:
         _SAFETY_HOOK = _safety_poll
 
@@ -393,6 +398,18 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
             import MetaTrader5 as _mt5_mod
             stock_screener = StockScreener(config, _mt5_mod, mt5b)
             log.info("Stock scanning ON (screened from the broker's stock list).")
+
+    # Performance-decay monitor: sizes DOWN (never up, never blocks) when recent closed
+    # trades are reliably losing. Seeded from the journal so a restart keeps its memory.
+    _decay = None
+    if getattr(config, "DECAY_MONITOR_ENABLED", False):
+        _decay = DecayMonitor.from_config(config)
+        try:
+            for _t in reversed(journal.get_recent_trades(_decay.window * 2)):
+                if _t.get("status") == "CLOSED" and _t.get("pnl") is not None:
+                    _decay.record(_t["pnl"])
+        except Exception as _de:
+            log.debug(f"Decay monitor seed skipped: {_de}")
     control.update(account=str(mt5b.get_account_login() or ""), state="running")
 
     # Reconcile any positions that were open when the bot last stopped
@@ -536,6 +553,19 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                 log.info(f"[{sym}] Outcome: {outcome} | P&L: {pnl_pct:+.2f}% | R={r_multiple:+.2f}")
 
                 governor.record_trade_closed(net_pnl)
+                if _decay is not None and trade_history:
+                    _was_decayed = _decay.status()["decayed"]
+                    _decay.record(net_pnl)
+                    _dst = _decay.status()
+                    if _dst["decayed"] and not _was_decayed:
+                        _msg = (f"Performance decay: last {_dst['n']} trades average "
+                                f"{_dst['mean']:+.2f} (t={_dst['t_stat']:.2f}). New trades are "
+                                f"sized {_decay.reduced:.2f}x until this recovers.")
+                        log.warning(_msg)
+                        _tg.info(_msg)
+                    elif _was_decayed and not _dst["decayed"]:
+                        log.info("Performance decay cleared: sizing back to normal.")
+                        _tg.info("Performance decay cleared: sizing back to normal.")
                 _daily_stats["trades"]    += 1
                 _daily_stats["total_pnl"] += net_pnl
                 if net_pnl > 0:
@@ -1630,6 +1660,8 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
 
                     if asset_class.is_stock(symbol):
                         size_mult *= float(config.STOCK_RISK_MULT)
+                    if _decay is not None:
+                        size_mult *= _decay.size_mult()
 
                     # ── HMM HIGH_VOL size reduction ──────────────────────────
                     # When the latent vol regime is HIGH_VOL or has high transition
@@ -1701,6 +1733,22 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                         log.info(f"[{symbol}] Sizing: {_lot_note}")
                         continue
 
+                    # Exact heat check with the real lot and stop (covers fixed sizing too).
+                    try:
+                        import MetaTrader5 as _m5h
+                        _tkh = _m5h.symbol_info_tick(symbol)
+                        _pxh = float(_tkh.ask if action == "BUY" else _tkh.bid)
+                        _slh = _pxh - sl_pips * point if action == "BUY" else _pxh + sl_pips * point
+                        _usd_h = mt5b.get_risk_usd(symbol, _pxh, _slh, adjusted_lot)
+                        _h_ok, _h_why = heat_allows(_open_heat, _usd_h, _act_eq, config)
+                    except Exception as _he:
+                        log.debug(f"[{symbol}] Heat re-check skipped: {_he}")
+                        _h_ok, _h_why = True, ""
+                    if not _h_ok:
+                        log.info(f"[{symbol}] Heat gate BLOCKED: {_h_why}")
+                        _funnel["governor"] += 1
+                        continue
+
                     log.info(
                         f"[{symbol}] Placing {action} | SL={sl_pips:.0f}pts | TP={tp_pips:.0f}pts | "
                         f"Lot={adjusted_lot} ({_lot_note})"
@@ -1728,8 +1776,9 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                             comment   = f"AIBot|{confidence}%|{regime_info['regime'][:3]}",
                         )
                         if result:
+                            _filled = float(result.get("volume") or adjusted_lot)
                             risk_usd = mt5b.get_risk_usd(
-                                symbol, result["price"], result["sl"], adjusted_lot
+                                symbol, result["price"], result["sl"], _filled
                             )
                             governor.record_order_placed()
                             open_count += 1  # keep local count current for this tick
@@ -1745,7 +1794,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                                 atr           = ctx["atr"],
                                 sl            = result["sl"],
                                 tp            = result["tp"],
-                                volume        = adjusted_lot,
+                                volume        = _filled,
                                 risk_usd      = risk_usd,
                             )
                             # Entry snapshot in the DB: survives restarts, and lets the
@@ -1766,7 +1815,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                                 entry_price     = result["price"],
                                 sl              = result["sl"],
                                 tp              = result["tp"],
-                                volume          = adjusted_lot,
+                                volume          = _filled,
                                 confidence      = confidence,
                                 regime          = regime_info["regime"],
                                 fingerprint     = fp,
@@ -1778,7 +1827,7 @@ def run(demo_mode: bool = False, reset_drawdown_halt: bool = False, control=None
                                 entry_price = result["price"],
                                 sl          = result["sl"],
                                 tp          = result["tp"],
-                                lot         = adjusted_lot,
+                                lot         = _filled,
                                 confidence  = confidence,
                                 regime      = regime_info["regime"],
                                 reasoning   = pm.get("reasoning", "")[:120],
